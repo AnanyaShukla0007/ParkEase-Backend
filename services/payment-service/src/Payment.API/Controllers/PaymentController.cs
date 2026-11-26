@@ -128,8 +128,8 @@ public class PaymentsController : ControllerBase
         });
     }
 
-    /// <summary>Refund payment</summary>
-    /// <remarks>Access: DRIVER, MANAGER, ADMIN. Refunds a previously paid payment when refund rules allow it.</remarks>
+    /// <summary>Request a refund</summary>
+    /// <remarks>Access: DRIVER, MANAGER, ADMIN. Creates a refund request; the amount is calculated by refund rules and an admin must approve it.</remarks>
     [HttpPut("{id:int}/refund")]
     [Authorize(Roles = "DRIVER,MANAGER,ADMIN")]
     public async Task<IActionResult> Refund(int id, [FromBody] RefundPaymentRequest request)
@@ -139,7 +139,52 @@ public class PaymentsController : ControllerBase
         return Ok(new
         {
             success = true,
-            message = "Payment refunded successfully.",
+            message = $"Refund request for Rs. {result.RefundAmount:0.##} sent to admin for approval.",
+            data = result
+        });
+    }
+
+    /// <summary>List pending refund requests</summary>
+    /// <remarks>Access: ADMIN.</remarks>
+    [HttpGet("refund-requests")]
+    [Authorize(Roles = "ADMIN")]
+    public async Task<IActionResult> RefundRequests()
+    {
+        return Ok(new
+        {
+            success = true,
+            data = await _paymentService.GetRefundRequestsAsync()
+        });
+    }
+
+    /// <summary>Approve a refund request</summary>
+    /// <remarks>Access: ADMIN.</remarks>
+    [HttpPut("{id:int}/refund/approve")]
+    [Authorize(Roles = "ADMIN")]
+    public async Task<IActionResult> ApproveRefund(int id)
+    {
+        var result = await _paymentService.ApproveRefundAsync(id);
+
+        return Ok(new
+        {
+            success = true,
+            message = "Refund approved.",
+            data = result
+        });
+    }
+
+    /// <summary>Reject a refund request</summary>
+    /// <remarks>Access: ADMIN.</remarks>
+    [HttpPut("{id:int}/refund/reject")]
+    [Authorize(Roles = "ADMIN")]
+    public async Task<IActionResult> RejectRefund(int id, [FromBody] RefundPaymentRequest request)
+    {
+        var result = await _paymentService.RejectRefundAsync(id, request);
+
+        return Ok(new
+        {
+            success = true,
+            message = "Refund request rejected.",
             data = result
         });
     }

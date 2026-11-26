@@ -39,6 +39,12 @@ public class PaymentDbContext : DbContext
             entity.Property(x => x.Amount)
                 .HasColumnType("numeric(18,2)");
 
+            entity.Property(x => x.RefundAmount)
+                .HasColumnType("numeric(18,2)");
+
+            entity.Property(x => x.RefundReason)
+                .HasMaxLength(500);
+
             entity.HasIndex(x => x.BookingId);
             entity.HasIndex(x => x.UserId);
         });

@@ -102,6 +102,7 @@ services:
       ASPNETCORE_ENVIRONMENT: Development
       ASPNETCORE_URLS: http://+:5004
       ConnectionStrings__DefaultConnection: Host=postgres;Port=5432;Database=parkease_booking_db;Username=postgres;Password=AnaPassword
+      Services__PaymentUrl: http://payment-service:5005
       Services__SpotUrl: http://spot-service:5003
       Services__ParkingLotUrl: http://parkinglot-service:5002
       JwtSettings__SecretKey: ParkEase@SuperSecretKey#2026!MustBeAtLeast32Chars

@@ -18,4 +18,7 @@ public class CreateBookingRequest
 
     public decimal EstimatedAmount { get; set; }
     public string Notes { get; set; } = string.Empty;
+
+    /// <summary>Type of the vehicle being parked (1 = 2-wheeler, 2 = 4-wheeler, 3 = heavy). Must match the spot.</summary>
+    public int? VehicleType { get; set; }
 }

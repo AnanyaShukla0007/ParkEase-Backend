@@ -26,6 +26,13 @@ public static class DependencyInjection
                 new Uri(configuration["Services:SpotUrl"]!);
         });
 
+        services.AddHttpClient<IPaymentClient, PaymentClient>(client =>
+        {
+            client.BaseAddress =
+                new Uri(configuration["Services:PaymentUrl"] ?? "http://localhost:5005");
+            client.Timeout = TimeSpan.FromSeconds(20);
+        });
+
         services.AddHttpClient<IParkingLotClient, ParkingLotClient>(client =>
         {
             client.BaseAddress =

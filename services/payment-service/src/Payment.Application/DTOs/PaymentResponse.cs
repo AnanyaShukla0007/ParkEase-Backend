@@ -16,6 +16,9 @@ public class PaymentResponse
     public string? Notes { get; set; }
     public DateTime? PaidAtUtc { get; set; }
     public DateTime? RefundedAtUtc { get; set; }
+    public decimal? RefundAmount { get; set; }
+    public string? RefundReason { get; set; }
+    public DateTime? RefundRequestedAtUtc { get; set; }
     public DateTime CreatedAtUtc { get; set; }
     public DateTime? UpdatedAtUtc { get; set; }
 }

@@ -17,12 +17,27 @@ public class BookingService : IBookingService
     public BookingService(
         IBookingRepository bookingRepository,
         ISpotClient spotClient,
-        IParkingLotClient parkingLotClient)
+        IParkingLotClient parkingLotClient,
+        IPaymentClient paymentClient)
     {
         _bookingRepository = bookingRepository;
         _spotClient = spotClient;
         _parkingLotClient = parkingLotClient;
+        _paymentClient = paymentClient;
     }
+
+    private readonly IPaymentClient _paymentClient;
+
+    private static string VehicleLabel(int type) => type switch
+    {
+        1 => "2-wheelers",
+        2 => "4-wheelers",
+        3 => "heavy vehicles",
+        _ => "other vehicles"
+    };
+
+    private const string PaymentUnavailable =
+        "Could not verify your payment right now. Please try again in a minute.";
 
     public async Task<BookingResponse> CreateAsync(CreateBookingRequest request)
     {
@@ -39,12 +54,22 @@ public class BookingService : IBookingService
         if (hasOverlap)
             throw new Exception("Spot already booked for selected time.");
 
+        var spot = await _spotClient.GetSpotByIdAsync(request.SpotId);
+
+        // A vehicle may only use a spot built for its type (e.g. a car can't take a bike spot).
+        if (request.VehicleType is > 0 && spot is not null && spot.VehicleType > 0 &&
+            spot.VehicleType != request.VehicleType)
+        {
+            throw new Exception(
+                $"Spot {spot.SpotNumber} is only for {VehicleLabel(spot.VehicleType)}. " +
+                $"Please choose a spot for {VehicleLabel(request.VehicleType.Value)}.");
+        }
+
         var reserved = await _spotClient.ReserveSpotAsync(request.SpotId);
 
         if (!reserved)
             throw new Exception("Unable to reserve selected spot.");
 
-        var spot = await _spotClient.GetSpotByIdAsync(request.SpotId);
         var estimatedAmount = request.EstimatedAmount > 0
             ? request.EstimatedAmount
             : CalculateEstimatedAmount(
@@ -155,6 +180,19 @@ public class BookingService : IBookingService
         if (booking.Status != BookingStatus.Confirmed)
             return false;
 
+        // "Pay later" pre-bookings must be paid before the driver can check in.
+        if (booking.BookingType == BookingType.PreBooking && booking.EstimatedAmount > 0)
+        {
+            var paid = await _paymentClient.GetNetPaidAsync(booking.Id)
+                ?? throw new Exception(PaymentUnavailable);
+
+            if (paid + 0.01m < booking.EstimatedAmount)
+                throw new Exception(
+                    $"Payment pending: please pay Rs. {booking.EstimatedAmount - paid:0.##} before check-in.");
+
+            booking.PaymentState = PaymentState.Paid;
+        }
+
         var occupied = await _spotClient.OccupySpotAsync(booking.SpotId);
 
         if (!occupied)
@@ -180,8 +218,7 @@ public class BookingService : IBookingService
         if (booking.Status != BookingStatus.Active)
             return false;
 
-        booking.Status = BookingStatus.Completed;
-        booking.CheckOutTimeUtc = DateTime.UtcNow;
+        var checkOutUtc = DateTime.UtcNow;
 
         if (booking.EstimatedAmount <= 0)
         {
@@ -192,9 +229,27 @@ public class BookingService : IBookingService
                 spot?.PricePerHour ?? 0);
         }
 
-        booking.FinalAmount = request.FinalAmount > 0
+        var finalAmount = request.FinalAmount > 0
             ? request.FinalAmount
-            : CalculateFinalAmount(booking, booking.CheckOutTimeUtc.Value);
+            : CalculateFinalAmount(booking, checkOutUtc);
+
+        // Prepaid bookings: if the driver stayed longer than paid for, collect the extra first.
+        // (If they left early, the unused amount can be requested back as a refund.)
+        if (booking.BookingType == BookingType.PreBooking && finalAmount > 0)
+        {
+            var paid = await _paymentClient.GetNetPaidAsync(booking.Id)
+                ?? throw new Exception(PaymentUnavailable);
+
+            if (paid + 0.01m < finalAmount)
+                throw new Exception(
+                    $"Extra time used: please pay the remaining Rs. {finalAmount - paid:0.##} before check-out.");
+
+            booking.PaymentState = PaymentState.Paid;
+        }
+
+        booking.Status = BookingStatus.Completed;
+        booking.CheckOutTimeUtc = checkOutUtc;
+        booking.FinalAmount = finalAmount;
         booking.UpdatedAtUtc = DateTime.UtcNow;
 
         await _spotClient.ReleaseSpotAsync(booking.SpotId);
@@ -256,21 +311,26 @@ public class BookingService : IBookingService
                 spot?.PricePerHour ?? 0);
         }
 
-        if (booking.Status == BookingStatus.Completed && booking.FinalAmount > 0)
-        {
-            return new FarePreviewResponse
-            {
-                BookingId = booking.Id,
-                EstimatedAmount = booking.EstimatedAmount,
-                FinalAmount = decimal.Round(booking.FinalAmount, 2)
-            };
-        }
+        var finalAmount = booking.Status == BookingStatus.Completed && booking.FinalAmount > 0
+            ? decimal.Round(booking.FinalAmount, 2)
+            : decimal.Round(CalculateFinalAmount(booking, end), 2);
+
+        var paid = await _paymentClient.GetNetPaidAsync(booking.Id);
+        var paidValue = paid ?? 0m;
+
+        // Before check-in the driver owes the booked estimate; after check-in, the running fare.
+        var owed = booking.Status == BookingStatus.Confirmed ? booking.EstimatedAmount : finalAmount;
 
         return new FarePreviewResponse
         {
             BookingId = booking.Id,
             EstimatedAmount = booking.EstimatedAmount,
-            FinalAmount = decimal.Round(CalculateFinalAmount(booking, end), 2)
+            FinalAmount = finalAmount,
+            PaidAmount = paid,
+            AmountDue = Math.Max(0m, decimal.Round(owed - paidValue, 2)),
+            RefundDue = booking.Status == BookingStatus.Completed
+                ? Math.Max(0m, decimal.Round(paidValue - finalAmount, 2))
+                : 0m
         };
     }
 
@@ -303,15 +363,14 @@ public class BookingService : IBookingService
             ? booking.EstimatedAmount / (decimal)bookedHours
             : 0;
 
+        // Billed in half-hour steps: up to 30 min = half the hourly rate,
+        // 31-60 min = full rate, 61-90 min = 1.5x, and so on.
         var parkedMinutes = (endUtc - startUtc).TotalMinutes;
-        if (parkedMinutes <= 30)
-            return decimal.Round(hourlyRate / 2, 2);
+        var halfHours = Math.Ceiling(parkedMinutes / 30);
+        if (halfHours < 1)
+            halfHours = 1;
 
-        var billableHours = Math.Ceiling(parkedMinutes / 60);
-        if (billableHours < 1)
-            billableHours = 1;
-
-        return decimal.Round(hourlyRate * (decimal)billableHours, 2);
+        return decimal.Round(hourlyRate * (decimal)halfHours / 2, 2);
     }
 
     public async Task<LastParkedResponse?> GetLastParkedAsync(int userId)

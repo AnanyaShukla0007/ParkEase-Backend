@@ -12,4 +12,7 @@ public interface IPaymentService
     Task<PaymentResponse> ProcessAsync(int id, ProcessPaymentRequest request);
     Task<PaymentResponse> FailAsync(int id, FailPaymentRequest request);
     Task<PaymentResponse> RefundAsync(int id, RefundPaymentRequest request);
+    Task<List<PaymentResponse>> GetRefundRequestsAsync();
+    Task<PaymentResponse> ApproveRefundAsync(int id);
+    Task<PaymentResponse> RejectRefundAsync(int id, RefundPaymentRequest request);
 }

@@ -107,10 +107,17 @@ public class PaymentService : IPaymentService
         return Map(payment);
     }
 
+    /// <summary>
+    /// Driver asks for a refund. The amount is calculated here (never trusted from the client)
+    /// and the request waits for an admin to approve or reject it.
+    /// </summary>
     public async Task<PaymentResponse> RefundAsync(int id, RefundPaymentRequest request)
     {
         var payment = await _paymentRepository.GetByIdAsync(id)
             ?? throw new KeyNotFoundException("Payment not found.");
+
+        if (payment.Status == PaymentStatus.RefundRequested)
+            throw new InvalidOperationException("A refund request for this payment is already waiting for admin approval.");
 
         if (payment.Status != PaymentStatus.Paid)
             throw new InvalidOperationException("Only paid payments can be refunded.");
@@ -118,21 +125,73 @@ public class PaymentService : IPaymentService
         var booking = await _bookingClient.GetBookingAsync(payment.BookingId)
             ?? throw new InvalidOperationException("Booking details are required before refund.");
 
-        var refundAmount = GetRefundAmount(payment, booking);
+        var bookingPayments = await _paymentRepository.GetByBookingIdAsync(payment.BookingId);
+        var refundAmount = GetRefundAmount(payment, booking, bookingPayments);
 
-        payment.Status = PaymentStatus.Refunded;
-        payment.RefundedAtUtc = DateTime.UtcNow;
+        payment.Status = PaymentStatus.RefundRequested;
+        payment.RefundAmount = refundAmount;
+        payment.RefundReason = string.IsNullOrWhiteSpace(request.Reason) ? null : request.Reason.Trim();
+        payment.RefundRequestedAtUtc = DateTime.UtcNow;
         payment.UpdatedAtUtc = DateTime.UtcNow;
-        payment.Notes = $"Refund amount: {refundAmount:0.##} {payment.Currency}. " +
-                        (string.IsNullOrWhiteSpace(request.Reason)
-                            ? "Eligible refund processed."
-                            : request.Reason.Trim());
 
         await _paymentRepository.UpdateAsync(payment);
         return Map(payment);
     }
 
-    private static decimal GetRefundAmount(PaymentEntity payment, BookingLookupResponse booking)
+    public async Task<List<PaymentResponse>> GetRefundRequestsAsync()
+        => (await _paymentRepository.GetAllAsync())
+            .Where(p => p.Status == PaymentStatus.RefundRequested)
+            .OrderBy(p => p.RefundRequestedAtUtc)
+            .Select(Map)
+            .ToList();
+
+    public async Task<PaymentResponse> ApproveRefundAsync(int id)
+    {
+        var payment = await _paymentRepository.GetByIdAsync(id)
+            ?? throw new KeyNotFoundException("Payment not found.");
+
+        if (payment.Status != PaymentStatus.RefundRequested)
+            throw new InvalidOperationException("This payment has no pending refund request.");
+
+        payment.Status = PaymentStatus.Refunded;
+        payment.RefundedAtUtc = DateTime.UtcNow;
+        payment.UpdatedAtUtc = DateTime.UtcNow;
+        payment.Notes = $"Refund of {payment.RefundAmount ?? payment.Amount:0.##} {payment.Currency} approved by admin.";
+
+        await _paymentRepository.UpdateAsync(payment);
+        return Map(payment);
+    }
+
+    public async Task<PaymentResponse> RejectRefundAsync(int id, RefundPaymentRequest request)
+    {
+        var payment = await _paymentRepository.GetByIdAsync(id)
+            ?? throw new KeyNotFoundException("Payment not found.");
+
+        if (payment.Status != PaymentStatus.RefundRequested)
+            throw new InvalidOperationException("This payment has no pending refund request.");
+
+        payment.Status = PaymentStatus.Paid;
+        payment.RefundAmount = null;
+        payment.RefundRequestedAtUtc = null;
+        payment.UpdatedAtUtc = DateTime.UtcNow;
+        payment.Notes = "Refund request rejected by admin" +
+                        (string.IsNullOrWhiteSpace(request.Reason) ? "." : $": {request.Reason.Trim()}");
+
+        await _paymentRepository.UpdateAsync(payment);
+        return Map(payment);
+    }
+
+    /// <summary>
+    /// Refund rules:
+    ///  - Cancelled before check-in: full refund only if cancelled within 15 minutes of booking.
+    ///  - After check-out: refund of unused prepaid time (paid more than the final fare).
+    /// The "half price for 30 minutes or less" rule is part of the fare itself, so leaving early
+    /// automatically shows up here as unused prepaid time.
+    /// </summary>
+    private static decimal GetRefundAmount(
+        PaymentEntity payment,
+        BookingLookupResponse booking,
+        List<PaymentEntity> bookingPayments)
     {
         if (booking.IsCancelled && booking.CheckInTimeUtc is null)
         {
@@ -143,19 +202,31 @@ public class PaymentService : IPaymentService
                 return payment.Amount;
 
             throw new InvalidOperationException(
-                "Refund is only available when a reservation is cancelled within 15 minutes before check-in.");
+                "Cancellation refunds are only available if you cancel within 15 minutes of making the booking.");
         }
 
         if (!booking.IsCompleted || booking.CheckInTimeUtc is null || booking.CheckOutTimeUtc is null)
-            throw new InvalidOperationException("Refund is only available after checkout or eligible cancellation.");
+            throw new InvalidOperationException(
+                "Refunds are available after check-out (for unused time) or for a cancellation made within 15 minutes of booking.");
 
-        var parkedMinutes = (booking.CheckOutTimeUtc.Value - booking.CheckInTimeUtc.Value).TotalMinutes;
+        var netPaid = NetPaid(bookingPayments);
+        var unused = decimal.Round(netPaid - booking.FinalAmount, 2);
 
-        if (parkedMinutes < 30)
-            return decimal.Round(payment.Amount / 2, 2);
+        if (unused <= 0)
+            throw new InvalidOperationException("No refund due — your final fare used up the full amount you paid.");
 
-        throw new InvalidOperationException("Refund is only available if you parked for less than 30 minutes.");
+        return Math.Min(payment.Amount, unused);
     }
+
+    /// <summary>Money kept for a booking: paid amounts minus approved / pending refunds.</summary>
+    private static decimal NetPaid(IEnumerable<PaymentEntity> payments)
+        => payments.Sum(p => p.Status switch
+        {
+            PaymentStatus.Paid => p.Amount,
+            PaymentStatus.RefundRequested => p.Amount - (p.RefundAmount ?? 0),
+            PaymentStatus.Refunded => p.Amount - (p.RefundAmount ?? p.Amount),
+            _ => 0m
+        });
 
     private static PaymentResponse Map(PaymentEntity payment) => new()
     {
@@ -171,6 +242,9 @@ public class PaymentService : IPaymentService
         Notes = payment.Notes,
         PaidAtUtc = payment.PaidAtUtc,
         RefundedAtUtc = payment.RefundedAtUtc,
+        RefundAmount = payment.RefundAmount,
+        RefundReason = payment.RefundReason,
+        RefundRequestedAtUtc = payment.RefundRequestedAtUtc,
         CreatedAtUtc = payment.CreatedAtUtc,
         UpdatedAtUtc = payment.UpdatedAtUtc
     };
